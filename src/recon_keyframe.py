@@ -210,8 +210,9 @@ model.diffusion_prior = BrainDiffusionPrior(
     cond_drop_prob=0.2,
     image_embed_scale=None,
 )
-    
-model.to(device)
+
+# Keep model on CPU to save GPU memory
+# model.to(device)
 
 utils.count_params(model.diffusion_prior)
 utils.count_params(model)
@@ -227,7 +228,7 @@ from transformers import AutoProcessor
 from modeling_git import GitForCausalLMClipEmb
 processor = AutoProcessor.from_pretrained("microsoft/git-large-coco")
 clip_text_model = GitForCausalLMClipEmb.from_pretrained("microsoft/git-large-coco")
-clip_text_model.to(device) # if you get OOM running this script, you can switch this to cpu and lower minibatch_size to 4
+# Keep clip_text_model on CPU to save GPU memory, move to GPU only when needed
 clip_text_model.eval().requires_grad_(False)
 clip_text_seq_dim = 257
 clip_text_emb_dim = 1024
@@ -246,7 +247,7 @@ class CLIPConverter(torch.nn.Module):
 clip_convert = CLIPConverter()
 state_dict = torch.load(f"/root/autodl-tmp/NeuroClips/data/bigG_to_L_epoch8.pth", map_location='cpu')['model_state_dict']
 clip_convert.load_state_dict(state_dict, strict=True)
-clip_convert.to(device) # if you get OOM running this script, you can switch this to cpu and lower minibatch_size to 4
+# Keep clip_convert on CPU to save GPU memory, move to GPU only when needed
 del state_dict
 
 # prep unCLIP
@@ -273,8 +274,8 @@ diffusion_engine = DiffusionEngine(network_config=network_config,
                        scale_factor=scale_factor,
                        disable_first_stage_autocast=disable_first_stage_autocast)
 # set to inference
+# Keep diffusion_engine on CPU to save GPU memory
 diffusion_engine.eval().requires_grad_(False)
-diffusion_engine.to(device)
 
 ckpt_path = f'/root/autodl-tmp/NeuroClips/data/unclip6_epoch0_step110000.ckpt'
 ckpt = torch.load(ckpt_path, map_location='cpu')
@@ -284,12 +285,16 @@ del ckpt
 batch={"jpg": torch.randn(1,3,1,1).to(device), # jpg doesnt get used, it's just a placeholder
       "original_size_as_tuple": torch.ones(1, 2).to(device) * 768,
       "crop_coords_top_left": torch.zeros(1, 2).to(device)}
+# Temporarily move diffusion_engine to GPU for initialization
+diffusion_engine.to(device)
 out = diffusion_engine.conditioner(batch)
 vector_suffix = out["vector"].to(device)
 print("vector_suffix", vector_suffix.shape)
+# Move diffusion_engine back to CPU
+diffusion_engine.to('cpu')
+torch.cuda.empty_cache()
 
-# get all reconstructions
-model.to(device)
+# Keep model on CPU, will move components to GPU as needed
 model.eval().requires_grad_(False)
 
 # all_images = None
@@ -299,42 +304,70 @@ all_predcaptions = []
 all_clipvoxels = None
 all_textvoxels = None
 
-minibatch_size = 10
+minibatch_size = 10  # Can increase if enough GPU memory available
 num_samples_per_image = 1
 assert num_samples_per_image == 1
 plotting = False
 index = 0
 with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
     for voxel, image in test_dl:
-        
+
+        # Move input to GPU
         voxel = voxel.unsqueeze(1).to(device)
         voxel = voxel.half()
-        
-        voxel_ridge = model.ridge(voxel,0) # 0th index of subj_list
-        backbone, clip_voxels, blurry_image_enc = model.backbone(voxel_ridge)
-        backbone = clip_voxels
 
-                
+        # Temporarily move ridge and backbone to GPU
+        model.ridge.to(device)
+        model.backbone.to(device)
+
+        voxel_ridge = model.ridge(voxel,0) # 0th index of subj_list
+        backbone_out, clip_voxels, blurry_image_enc = model.backbone(voxel_ridge)
+        backbone_out = clip_voxels
+
+        # Move ridge and backbone back to CPU
+        model.ridge.to('cpu')
+        model.backbone.to('cpu')
+        torch.cuda.empty_cache()
+
         # Save retrieval submodule outputs
         if all_clipvoxels is None:
             all_clipvoxels = clip_voxels.cpu()
         else:
             all_clipvoxels = torch.vstack((all_clipvoxels, clip_voxels.cpu()))
-        
+
+        # Move diffusion prior to GPU
+        model.diffusion_prior.to(device)
+
         # Feed voxels through OpenCLIP-bigG diffusion prior
-        prior_out = model.diffusion_prior.p_sample_loop(backbone.shape, 
-                        text_cond = dict(text_embed = backbone), 
+        prior_out = model.diffusion_prior.p_sample_loop(backbone_out.shape,
+                        text_cond = dict(text_embed = backbone_out),
                         cond_scale = 1., timesteps = 20)
 
+        # Move diffusion prior back to CPU
+        model.diffusion_prior.to('cpu')
+        torch.cuda.empty_cache()
+
         prior_out = prior_out.to(device)
-        
+
+        # Temporarily move text models to GPU for caption generation
+        clip_convert.to(device)
+        clip_text_model.to(device)
+
         pred_caption_emb = clip_convert(prior_out)
         generated_ids = clip_text_model.generate(pixel_values=pred_caption_emb, max_length=20)
         generated_caption = processor.batch_decode(generated_ids, skip_special_tokens=True)
         all_predcaptions = np.hstack((all_predcaptions, generated_caption))
         print(generated_caption)
-        
+
+        # Move text models back to CPU to free GPU memory
+        clip_convert.to('cpu')
+        clip_text_model.to('cpu')
+        torch.cuda.empty_cache()
+
         # Feed diffusion prior outputs through unCLIP
+        # Move diffusion engine to GPU
+        diffusion_engine.to(device)
+
         for i in range(len(voxel)):
             index += 1
             print(index)
@@ -358,7 +391,7 @@ with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
 
             if blurry_recon:
                 blurred_image = (autoenc.decode(blurry_image_enc[0]/0.18215).sample/ 2 + 0.5).clamp(0,1)
-                
+
                 for i in range(len(voxel)):
                     im = torch.Tensor(blurred_image[i])
                     if all_blurryrecons is None:
@@ -371,9 +404,13 @@ with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
                         plt.axis('off')
                         plt.show()
 
-            if plotting: 
+            if plotting:
                 print(model_name)
                 err # dont actually want to run the whole thing with plotting=True
+
+        # Move diffusion engine back to CPU
+        diffusion_engine.to('cpu')
+        torch.cuda.empty_cache()
             
 
 # resize outputs before saving
