@@ -1,6 +1,6 @@
 from diffusers.models.resnet import ResnetBlock2D, Upsample2D
 from diffusers.models.attention_processor import Attention
-from diffusers.models.unet_2d_blocks import UNetMidBlock2D, get_up_block
+from diffusers.models.unets.unet_2d_blocks import UNetMidBlock2D, get_up_block
 import torch
 import torch.nn as nn
 import einops
